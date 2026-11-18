@@ -1,4 +1,4 @@
 {
-  "_comment": "Base du site VoirAnime (scraping). Éditez si le domaine change ; hot-reloadé.",
-  "base": "https://voir-anime.to"
+  "_comment": "Base du site VoirAnime (scraping). voir-anime.to est MORT (2026-11-18) -> voiranime.rip (site redesigné, thème xcard). Éditez si le domaine change ; hot-reloadé.",
+  "base": "https://voiranime.rip"
 }

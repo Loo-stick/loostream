@@ -5,33 +5,40 @@ import { applyMultiAudio } from '../multiaudio';
 import { makeEndpointConfig } from '../endpoint-config';
 import { titlesMatch, expandTitles } from '../matching';
 
-// VoirAnime — anime VOSTFR/VF (voir-anime.to). Provider Onyx VoirAnimeProvider.
-// Site WordPress/Madara, structure identique à VoirDrama :
-//   recherche : /?s={titre}&post_type=wp-manga
-//   fiche     : /anime/{slug}/                 ← "-vf" = doublé, sinon VOSTFR
-//   lecture   : /anime/{slug}/{slug}-{N}-vostfr/ ← blob JSON de lecteurs "LECTEUR"
-// Hôtes servis : vidmoly (extractible), my.mail.ru (extractible), voe…
+// VoirAnime — anime VOSTFR/VF. Provider Onyx AnimamixProvider.
 //
-// Scraping pur (pas d'API Movix pour l'anime). Keyé par titre : on résout
-// l'id Stremio (tt/tmdb) → titre via TMDB, puis recherche + numéro d'épisode.
-// Numérotation ABSOLUE (One Piece 1171) — jusqu'à 4 chiffres.
+// ⚠️ 2026-11-18 : l'ancien domaine voir-anime.to est MORT (plus de DNS du tout).
+// Le successeur vivant est **voiranime.rip**, un site REDESIGNÉ (thème "xcard",
+// PAS le Madara/WordPress d'avant) → scraping entièrement réécrit.
+//
+// Structure voiranime.rip :
+//   recherche : /catalogue/?search={titre}  → <a href="/{slug}/" class="card-base">
+//                                              + titre dans <img ... alt="{titre}">
+//   fiche     : /{slug}/                     → <a class="season-card" href="/{slug}/saison-{N}/">
+//                                              (films inclus : une "saison-1" à 1 épisode)
+//   saison    : /{slug}/saison-{N}/          → <a class="episode-card"
+//                                                 href="/{slug}/saison-{N}/episode-{E}/vostfr/"
+//                                                 data-langs="vostfr vf">
+//   lecture   : /{slug}/saison-{N}/episode-{E}/{vostfr|vf}/
+//                → <select id="epLecteurSelect">
+//                     <option value="{embedUrl}" data-restricted="false">…
+// Hôtes servis : vidmoly, ansembed, voe/voembed… (extraits par nos extracteurs).
+//
+// Scraping pur (pas d'API). Keyé par titre : on résout l'id Stremio → titre via TMDB,
+// puis recherche + navigation saison/épisode.
 
 const STREAMS_TTL_MS = 15 * 60 * 1000;
 const EMPTY_TTL_MS = 5 * 60 * 1000;
 const SCRAPE_TIMEOUT_MS = 15000;
 const MAX_EXTRACTIONS = 6;
-const MAX_VARIANTS = 2; // au plus une fiche VF + une VOSTFR
+const MAX_CANDIDATES = 3; // au plus 3 fiches candidates à explorer par titre
 
 const siteEndpoints = makeEndpointConfig('voiranime-endpoints.json', 'VOIRANIME_ENDPOINTS_CONFIG', {
-  base: 'https://voir-anime.to',
+  base: 'https://voiranime.rip',
 });
 export const reloadVoirAnimeEndpoints = siteEndpoints.reload;
 export const getVoirAnimeEndpoints = siteEndpoints.get;
-const SITE_BASE = () => siteEndpoints.get().base;
-
-const PLAYER_RX = /"([^"]*LECTEUR[^"]*)"\s*:\s*"(?:[^"\\]|\\.)*?src=\\?["']?(https?:(?:[^"'\\\s]|\\\/)+)/g;
-const SEARCH_ITEM_RX = /<h3[^>]*>\s*<a\s+href="(https?:\/\/[a-z0-9.-]+\/anime\/[^"]+)"[^>]*>([^<]+)<\/a>/g;
-const CHAPTER_RX = /<li[^>]*class="[^"]*wp-manga-chapter[^"]*"[^>]*>[\s\S]{0,300}?<a\s+href="(https?:\/\/[a-z0-9.-]+\/anime\/[^"]+)"[^>]*>([\s\S]{0,120}?)<\/a>/g;
+const SITE_BASE = () => siteEndpoints.get().base.replace(/\/+$/, '');
 
 const BROWSER_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -61,21 +68,10 @@ async function getHtml(url: string): Promise<string | null> {
   }
 }
 
-/** "Naruto Shippuden (VF)" -> "narutoshippuden" — pour comparer des titres. */
-function normalizeTitle(t: string): string {
-  return t
-    .normalize('NFD').replace(/[̀-ͯ]/g, '')
-    .toLowerCase()
-    .replace(/\((?:vf|vostfr|vost|vo|multi)\)/g, '')
-    .replace(/\b(19|20)\d{2}\b/g, '')
-    .replace(/[^a-z0-9]+/g, '')
-    .trim();
-}
-
-function languageOf(url: string, title: string): string {
-  const slug = url.replace(/\/+$/, '').split('/').pop() || '';
-  if (/-vf$/.test(slug) || /\(\s*vf\s*\)/i.test(title)) return 'VF';
-  return 'VOSTFR';
+/** URL absolue depuis un href relatif ("/slug/" -> "https://voiranime.rip/slug/"). */
+function abs(href: string): string {
+  if (/^https?:\/\//i.test(href)) return href;
+  return SITE_BASE() + (href.startsWith('/') ? href : '/' + href);
 }
 
 function serverName(url: string, fallback: string): string {
@@ -89,92 +85,97 @@ function serverName(url: string, fallback: string): string {
   }
 }
 
-interface AnimeEmbed { url: string; server: string; }
-interface Candidate { url: string; title: string; language: string; }
-
-/** "One Piece" -> "one-piece" (slug d'URL). */
-function slugify(t: string): string {
-  return t.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+/** Récupère la valeur d'un attribut dans une balise ouvrante "<a ...>". */
+function attr(tag: string, name: string): string | null {
+  const m = tag.match(new RegExp(`\\b${name}="([^"]*)"`, 'i'));
+  return m ? m[1] : null;
 }
 
-/**
- * Bases de slug à essayer, en ordre de priorité. voir-anime DÉCOUPE par saison
- * (S1 = /anime/{slug}/, S2 = /anime/{slug}-2/, numérotation PAR SAISON) et héberge
- * souvent l'anime sous son titre ROMAJI (jigokuraku) plutôt que le titre affiché
- * (hell-s-paradise, souvent un placeholder). On essaie donc le romaji ET l'affiché.
- */
-function slugBasesFor(titles: string[], season?: number): string[] {
-  const out: string[] = [];
-  for (const t of titles) {
-    const s = slugify(t);
-    if (!s) continue;
-    if (!season || season <= 1) out.push(s);
-    else out.push(`${s}-${season}`, `${s}-saison-${season}`, `${s}-season-${season}`);
-  }
-  return [...new Set(out)];
+/** Toutes les balises ouvrantes <a ...> d'un HTML. */
+function anchorTags(html: string): string[] {
+  return html.match(/<a\b[^>]*>/gi) || [];
 }
 
+interface Candidate { slug: string; title: string; }
+
+/** Recherche : /catalogue/?search={kw} → fiches candidates matchées par titre. */
 async function searchSite(keyword: string, wantedTitles: string[]): Promise<Candidate[]> {
-  const html = await getHtml(`${SITE_BASE()}/?s=${encodeURIComponent(keyword)}&post_type=wp-manga`);
+  const html = await getHtml(`${SITE_BASE()}/catalogue/?search=${encodeURIComponent(keyword)}`);
   if (!html) return [];
-  const wanted = expandTitles(wantedTitles); // nom de base inclus (sous-titre TMDB)
+  const wanted = expandTitles(wantedTitles);
   const out: Candidate[] = [];
   const seen = new Set<string>();
-  for (const m of html.matchAll(SEARCH_ITEM_RX)) {
-    const url = m[1];
+  // Carte : <a href="/{slug}/" class="...card-base..."> … <img … alt="{titre}">
+  const cardRx = /<a\s+href="([^"]+)"\s+class="[^"]*card-base[^"]*"[^>]*>[\s\S]*?alt="([^"]*)"/gi;
+  for (const m of html.matchAll(cardRx)) {
+    const href = m[1];
     const name = m[2].trim();
-    if (seen.has(url)) continue;
-    seen.add(url);
-    // Match STRICT token-set contre titre FR + original (l'anime n'expose pas
-    // d'année fiable) — fini le match par préfixe (« Naruto » ⊄ « Naruto Shippuden »).
+    const slug = href.replace(/^\/+|\/+$/g, '');
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
     if (!titlesMatch(wanted, name)) continue;
-    out.push({ url, title: name, language: languageOf(url, name) });
+    out.push({ slug, title: name });
+    if (out.length >= MAX_CANDIDATES) break;
   }
-  // Une fiche par langue, la correspondance la plus proche d'abord.
-  const byLang = new Map<string, Candidate>();
-  for (const c of out.sort((a, b) => normalizeTitle(a.title).length - normalizeTitle(b.title).length)) {
-    if (!byLang.has(c.language)) byLang.set(c.language, c);
-  }
-  return [...byLang.values()].slice(0, MAX_VARIANTS);
+  return out;
 }
 
-/**
- * Numéro d'épisode d'un chapitre. Anime = numérotation absolue jusqu'à 4
- * chiffres (One Piece 1171). Slug type "one-piece-1171-vostfr".
- */
-function episodeNumberOf(label: string, url: string): number | null {
-  const slug = url.replace(/\/+$/, '').split('/').pop() || '';
-  const kw = label.match(/(?:épisode|episode|ep)\s*0*(\d+)/i) || slug.match(/-(?:episode|ep)-0*(\d+)/i);
-  if (kw) return Number(kw[1]);
-  const fromSlug = slug.match(/-0*(\d{1,4})(?:-(?:vf|vostfr|vost|vo|multi))?$/i);
-  if (fromSlug) return Number(fromSlug[1]);
-  const fromLabel = label.match(/(?:^|[\s-])0*(\d{1,4})\s*$/);
-  if (fromLabel) return Number(fromLabel[1]);
-  return null;
+interface SeasonLink { num: number; href: string; }
+
+/** Fiche /{slug}/ → liens de saison (season-card), numéro extrait de "saison-{N}". */
+function seasonsFromAnime(html: string): SeasonLink[] {
+  const out: SeasonLink[] = [];
+  const seen = new Set<string>();
+  for (const tag of anchorTags(html)) {
+    if (!/\bseason-card\b/.test(tag)) continue;
+    const href = attr(tag, 'href');
+    if (!href) continue;
+    const m = href.match(/\/saison-(\d+)\//i);
+    const num = m ? Number(m[1]) : 1;
+    if (seen.has(href)) continue;
+    seen.add(href);
+    out.push({ num, href: abs(href) });
+  }
+  return out;
 }
 
-/** URL de lecture du bon épisode depuis le HTML d'une fiche (films = 1 seul). */
-function episodePageFromHtml(html: string, episode?: number): string | null {
-  const chapters: { url: string; label: string }[] = [];
-  for (const m of html.matchAll(CHAPTER_RX)) {
-    chapters.push({ url: m[1], label: m[2].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim() });
+interface EpisodeLink { num: number; href: string; langs: string[] }
+
+/** Page saison → cartes d'épisode (episode-card), numéro de "episode-{E}", langues. */
+function episodesFromSeason(html: string): EpisodeLink[] {
+  const out: EpisodeLink[] = [];
+  const seen = new Set<string>();
+  for (const tag of anchorTags(html)) {
+    if (!/\bepisode-card\b/.test(tag)) continue;
+    const href = attr(tag, 'href');
+    if (!href) continue;
+    const m = href.match(/\/episode-(\d+)\//i);
+    if (!m) continue;
+    const num = Number(m[1]);
+    const langs = (attr(tag, 'data-langs') || '').toLowerCase().split(/\s+/).filter(Boolean);
+    if (seen.has(href)) continue;
+    seen.add(href);
+    out.push({ num, href: abs(href), langs });
   }
-  if (chapters.length === 0) return null;
-  if (!episode) return chapters[0].url; // film / OAV : un seul chapitre
-  for (const c of chapters) {
-    if (episodeNumberOf(c.label, c.url) === episode) return c.url;
-  }
-  return null;
+  return out;
 }
 
+interface AnimeEmbed { url: string; server: string; }
+
+/** Page de lecture → embeds du <select id="epLecteurSelect"> (hors data-restricted). */
 async function playersFrom(readingUrl: string): Promise<AnimeEmbed[]> {
   const html = await getHtml(readingUrl);
   if (!html) return [];
+  // On isole le <select id="epLecteurSelect"> … </select> pour ne lire QUE ses options.
+  const sel = html.match(/<select[^>]*id="epLecteurSelect"[^>]*>([\s\S]*?)<\/select>/i);
+  const scope = sel ? sel[1] : html;
   const out: AnimeEmbed[] = [];
   const seen = new Set<string>();
-  for (const m of html.matchAll(PLAYER_RX)) {
-    const url = m[2].replace(/\\\//g, '/');
+  const optRx = /<option\s+value="([^"]+)"([^>]*)>/gi;
+  for (const m of scope.matchAll(optRx)) {
+    const url = m[1];
+    if (!/^https?:\/\//i.test(url)) continue;
+    if (/data-restricted="true"/i.test(m[2])) continue; // lecteur premium/verrouillé
     if (seen.has(url)) continue;
     seen.add(url);
     out.push({ url, server: serverName(url, 'voiranime') });
@@ -182,7 +183,7 @@ async function playersFrom(readingUrl: string): Promise<AnimeEmbed[]> {
   return out;
 }
 
-/** Filtre aux hôtes gérés, dédoublonne, extrait en parallèle. */
+/** Filtre aux hôtes gérés, dédoublonne par serveur, extrait en parallèle. */
 async function extractAll(
   embeds: AnimeEmbed[], language: string, extractorConfig: ExtractorConfig
 ): Promise<VoirAnimeStream[]> {
@@ -225,6 +226,47 @@ async function extractAll(
   return streams;
 }
 
+/**
+ * Résout les URLs de lecture (une par langue dispo) pour (slug, saison, épisode).
+ * Navigation : fiche → carte de saison → page saison → carte d'épisode. Films :
+ * saison-1 / premier épisode. L'URL d'une carte d'épisode pointe sur /vostfr/ ;
+ * on dérive la variante /vf/ via data-langs.
+ */
+async function readingUrlsFor(
+  slug: string, mediaType: 'movie' | 'series', season: number | undefined, episode: number | undefined
+): Promise<{ lang: string; url: string }[]> {
+  const animeHtml = await getHtml(`${SITE_BASE()}/${slug}/`);
+  if (!animeHtml) return [];
+  const seasons = seasonsFromAnime(animeHtml);
+  if (seasons.length === 0) return [];
+
+  const target = mediaType === 'series' ? (season || 1) : 1;
+  const season0 =
+    seasons.find(s => s.num === target) ||
+    (seasons.length === 1 ? seasons[0] : seasons.find(s => s.num === 1)) ||
+    null;
+  if (!season0) return [];
+
+  const seasonHtml = await getHtml(season0.href);
+  if (!seasonHtml) return [];
+  const eps = episodesFromSeason(seasonHtml);
+  if (eps.length === 0) return [];
+
+  const ep = mediaType === 'series'
+    ? eps.find(e => e.num === episode)
+    : (eps.find(e => e.num === 1) || eps[0]);
+  if (!ep) return [];
+
+  // Base sans segment de langue : /{slug}/saison-{N}/episode-{E}/
+  const base = ep.href.replace(/\/(vostfr|vf)\/?$/i, '/');
+  const langs = ep.langs.length ? ep.langs : ['vostfr'];
+  const out: { lang: string; url: string }[] = [];
+  if (langs.includes('vostfr')) out.push({ lang: 'VOSTFR', url: base + 'vostfr/' });
+  if (langs.includes('vf')) out.push({ lang: 'VF', url: base + 'vf/' });
+  if (out.length === 0) out.push({ lang: 'VOSTFR', url: ep.href });
+  return out;
+}
+
 export async function getVoirAnimeStreams(
   id: string,
   mediaType: 'movie' | 'series',
@@ -240,10 +282,10 @@ export async function getVoirAnimeStreams(
   const mode = extractorConfig.useMediaFlow ? 'mf' : 'loc';
   const key = mediaType === 'series'
     ? `voiranime:${mode}:series:${id}:${season || 1}:${episode}`
-    : `voiranime:${mode}:movie:${id || normalizeTitle(title)}`;
-  // Titre ROMAJI (AniList) d'abord — voir-anime indexe en romaji —, puis original
-  // (kanji) et affiché. Le matcher strict tranche ensuite (token-set exact).
-  const titles = [...new Set([...altTitles, originalTitle, title].filter(Boolean) as string[])];
+    : `voiranime:${mode}:movie:${id || title.toLowerCase()}`;
+  // Titre affiché (FR) d'abord — voiranime.rip indexe en français/TMDB —, puis
+  // original (kanji) et alternatifs (romaji). Le matcher strict tranche ensuite.
+  const titles = [...new Set([title, originalTitle, ...altTitles].filter(Boolean) as string[])];
   return cached(
     key, STREAMS_TTL_MS,
     async () => { const s = await fetchVoirAnimeStreams(mediaType, titles, season, episode, extractorConfig); return applyMultiAudio(s); },
@@ -254,47 +296,25 @@ export async function getVoirAnimeStreams(
 async function fetchVoirAnimeStreams(
   mediaType: 'movie' | 'series', titles: string[], season: number | undefined, episode: number | undefined, extractorConfig: ExtractorConfig
 ): Promise<VoirAnimeStream[]> {
-  const ep = mediaType === 'series' ? episode : undefined;
-  const bases = slugBasesFor(titles, mediaType === 'series' ? season : undefined);
-
-  // On essaie chaque base de slug ; on ne retient QUE la première qui contient
-  // réellement l'épisode demandé (évite les fiches placeholder à 3 épisodes).
-  for (const base of bases) {
-    const fiches: { lang: string; reading: string }[] = [];
-    for (const [suffix, lang] of [['', 'VOSTFR'], ['-vf', 'VF']] as const) {
-      const html = await getHtml(`${SITE_BASE()}/anime/${base}${suffix}/`);
-      if (!html || !/wp-manga-chapter/.test(html)) continue;
-      const reading = episodePageFromHtml(html, ep);
-      if (reading) fiches.push({ lang, reading });
-    }
-    if (fiches.length === 0) continue; // ce slug n'a pas l'épisode → suivant
-
-    const groups = await Promise.all(fiches.map(async f => {
-      const embeds = await playersFrom(f.reading);
-      if (embeds.length === 0) return [] as VoirAnimeStream[];
-      console.log(`[VoirAnime] ${f.lang} (${base}): ${embeds.length} lecteur(s)`);
-      return extractAll(embeds, f.lang, extractorConfig);
-    }));
-    const streams = groups.flat();
-    if (streams.length) {
-      console.log(`[VoirAnime] Returning ${streams.length} stream(s) [${base}]`);
-      return streams;
-    }
-  }
-
-  // Repli recherche (S1 uniquement — pas de ciblage de saison fiable).
-  if (!season || season <= 1) {
-    for (const t of titles) {
-      const cands = await searchSite(t, titles);
-      const groups = await Promise.all(cands.map(async c => {
-        const html = await getHtml(c.url);
-        const reading = html ? episodePageFromHtml(html, ep) : null;
-        if (!reading) return [] as VoirAnimeStream[];
-        const embeds = await playersFrom(reading);
-        return extractAll(embeds, c.language, extractorConfig);
+  const tried = new Set<string>();
+  for (const t of titles) {
+    const cands = await searchSite(t, titles);
+    for (const c of cands) {
+      if (tried.has(c.slug)) continue;
+      tried.add(c.slug);
+      const readings = await readingUrlsFor(c.slug, mediaType, season, episode);
+      if (readings.length === 0) continue;
+      const groups = await Promise.all(readings.map(async r => {
+        const embeds = await playersFrom(r.url);
+        if (embeds.length === 0) return [] as VoirAnimeStream[];
+        console.log(`[VoirAnime] ${r.lang} (${c.slug}): ${embeds.length} lecteur(s)`);
+        return extractAll(embeds, r.lang, extractorConfig);
       }));
       const streams = groups.flat();
-      if (streams.length) { console.log(`[VoirAnime] Returning ${streams.length} stream(s) [search:${t}]`); return streams; }
+      if (streams.length) {
+        console.log(`[VoirAnime] Returning ${streams.length} stream(s) [${c.slug}]`);
+        return streams;
+      }
     }
   }
   console.log(`[VoirAnime] Aucun stream pour "${titles[0]}"`);
