@@ -6,23 +6,27 @@ import { makeDnsSafeAgent } from '../dns-resolve';
 import { probeHlsResolution } from '../hls-resolution';
 
 // Miaw (miaw.tv) — gros agrégateur FR (films/séries/animés), API JSON OUVERTE keyée TMDB,
-// VF ET VOSTFR. Protocole reversé le 2026-11-10 :
+// VF ET VOSTFR. Protocole reversé le 2026-11-10, mis à jour 2026-12-02 :
 //   GET /api/watch/movie/<tmdbId>
 //   GET /api/watch/series/<tmdbId>?season=<s>&episode=<e>
 //     -> { data:{ players:[{ type, language, src, ... }] } }
 //
-// Lecteurs gardés (VF/VOSTFR) :
-//   • blink  (lecteur natif miaw) : src = miaw.tv/api/blink/v/<JWT court> -> 302 -> zen-blk
-//     -> 302 -> zen-blk/...mp4?ff=<signé>. On renvoie l'URL /api/blink/v TELLE QUELLE
-//     (hôte miaw.tv, donc DIRECTABLE ; re-forge un ?ff frais à chaque accès -> pas d'URL
-//     signée à cacher). L'URL ?ff joue SANS referer (206) ; seul un referer ÉTRANGER la
-//     casse (403) -> on NE pose PAS de referer -> direct-first. Si Nuvio ne suit pas le 302
-//     ou si le ?ff est IP-lié -> basculer miaw.tv en PROXY_FORCED_HOSTS (deliver.ts).
+// Lecteurs par priorité :
+//   • miwav  (type blink, src /api/miwav/hd/*.m3u8) : 302 -> CDN miwav.net HLS STATIQUE.
+//     Pas de token, pas d'expiration (max-age=14400), CORS *, okhttp OK -> DIRECT PARFAIT.
+//     Couverture : films VF seulement (nov. 2026).
+//   • uqload/hd (type blink, src /api/uqload/hd/*.m3u8) : 302 -> uqload.vc HLS (token 4h).
+//     Large couverture (films/séries/anime, VF+VOSTFR). Passe par proxy (uqload dans
+//     PROXY_FORCED_HOSTS). Le workhorse de la source miaw.
 //   • vidzy  : src = vidzy.org/.../<lang> -> extractStream (extracteur vidzy existant).
 //   • source : src = sharecloudy.com/iframe/<id> -> extractStream (famille sharecloudy).
-// (moviez / uqload : à ajouter plus tard si besoin.)
+//   • blink JWT (type blink, src https://miaw.tv/api/blink/v/<JWT>) : 302 -> zen-blk MP4.
+//     DÉPRIORISÉ : le JWT contient un champ `net` = empreinte réseau du serveur -> le 302
+//     est lié à l'IP de nipogi, injouable en direct depuis le client. Fonctionne uniquement
+//     via proxy (miaw.tv dans PROXY_FORCED_HOSTS, deliver.ts). Fallback quand ni miwav
+//     ni uqload/hd n'existent pour cette langue.
 
-const STREAMS_TTL_MS = 10 * 60 * 1000;   // court : les JWT blink sont de durée limitée
+const STREAMS_TTL_MS = 10 * 60 * 1000;
 const EMPTY_TTL_MS = 5 * 60 * 1000;
 const REQ_TIMEOUT_MS = 15000;
 
@@ -51,6 +55,29 @@ function languageOf(lang: string): string | null {
   if (l === 'vostfr' || l === 'vost') return 'VOSTFR';
   if (l === 'vf') return 'VF';
   return null; // VO / autres -> écartés
+}
+
+function blinkPriority(p: Player): number {
+  const src = p.src || '';
+  if (p.type === 'blink' && src.startsWith('/api/miwav/')) return 0;
+  if (p.type === 'blink' && src.startsWith('/api/uqload/')) return 1;
+  if (p.type !== 'blink') return 2;
+  if (src.startsWith('http')) return 3;
+  return 4;
+}
+
+async function resolveMiawHlsRedirect(path: string): Promise<string | null> {
+  try {
+    const { status, headers } = await axios.get(`${BASE()}${path}`, {
+      headers: { 'User-Agent': UA },
+      timeout: REQ_TIMEOUT_MS,
+      maxRedirects: 0,
+      validateStatus: () => true,
+      httpsAgent: agent,
+    });
+    if (status >= 300 && status < 400 && headers.location) return headers.location;
+    return null;
+  } catch { return null; }
 }
 
 function hostName(url: string): string {
@@ -101,45 +128,81 @@ async function fetchMiawStreams(
     if (!Array.isArray(players)) return [];
   } catch { return []; }
 
+  // Trier les players : miwav > uqload/hd > extractable > blink JWT.
+  // La boucle séquentielle et le dédup `miaw-native:lang` font que le premier gagne.
+  const prioritized = [...players].sort((a, b) => blinkPriority(a) - blinkPriority(b));
+
   const seen = new Set<string>();
-  const results = await Promise.all(players.map(async (p): Promise<MiawStream[]> => {
+  const results: MiawStream[] = [];
+
+  for (const p of prioritized) {
     const lang = languageOf(p.language || '');
-    if (!lang || !p.src) return [];
+    if (!lang || !p.src) continue;
 
     if (p.type === 'blink') {
-      // Lecteur natif miaw : URL /api/blink/v (miaw.tv) directable, pas de referer -> direct-first.
-      const dedupe = `miaw:${lang}`;
-      if (seen.has(dedupe)) return [];
-      seen.add(dedupe);
-      // PAS de sonde de résolution : fetcher /api/blink/v côté serveur à chaque requête
-      // déclenchait l'anti-abus du backend (rate-limit du blink/token -> lecture cassée,
-      // y compris pour le client). La lecture prime sur l'affichage de la résolution -> « HD ».
-      return [{ url: p.src, quality: 'HD', language: lang, server: 'miaw' }];
+      const src = p.src;
+
+      // miwav HLS : /api/miwav/hd/*.m3u8 → 302 → CDN miwav.net (statique, 0 expiration)
+      if (src.startsWith('/api/miwav/')) {
+        const dedupe = `miaw-native:${lang}`;
+        if (seen.has(dedupe)) continue;
+        seen.add(dedupe);
+        const cdnUrl = await resolveMiawHlsRedirect(src);
+        if (!cdnUrl) continue;
+        let quality = 'HD';
+        const probe = await probeHlsResolution(cdnUrl, {});
+        if (probe.dead) continue;
+        if (probe.quality) quality = probe.quality;
+        results.push({ url: cdnUrl, quality, language: lang, server: 'miaw' });
+        continue;
+      }
+
+      // uqload/hd HLS : /api/uqload/hd/*.m3u8 → 302 → uqload CDN (token 4h, proxy)
+      if (src.startsWith('/api/uqload/')) {
+        const dedupe = `uqload-hd:${lang}`;
+        if (seen.has(dedupe)) continue;
+        seen.add(dedupe);
+        const cdnUrl = await resolveMiawHlsRedirect(src);
+        if (!cdnUrl) continue;
+        let quality = 'HD';
+        const probe = await probeHlsResolution(cdnUrl, {});
+        if (probe.dead) continue;
+        if (probe.quality) quality = probe.quality;
+        results.push({ url: cdnUrl, quality, language: lang, server: 'uqload' });
+        continue;
+      }
+
+      // blink JWT : URL absolue → fallback (IP-lié, ne joue qu'en proxy)
+      if (src.startsWith('http')) {
+        const dedupe = `miaw-native:${lang}`;
+        if (seen.has(dedupe)) continue;
+        seen.add(dedupe);
+        results.push({ url: src, quality: 'HD', language: lang, server: 'miaw' });
+        continue;
+      }
+
+      continue; // URL relative non reconnue
     }
 
-    // vidzy / sharecloudy -> extracteurs existants.
-    if (!detectExtractor(p.src)) return [];
+    // vidzy / sharecloudy → extracteurs existants.
+    if (!detectExtractor(p.src)) continue;
     const host = hostName(p.src);
     const dedupe = `${host}:${lang}`;
-    if (seen.has(dedupe)) return [];
+    if (seen.has(dedupe)) continue;
     seen.add(dedupe);
     const ex = await extractStream(p.src, extractorConfig);
-    if (!ex?.url) return [];
-    // Résolution RÉELLE pour les m3u8 (sharecloudy/vidzy) : on lit le SPS du 1er segment TS
-    // sur le CDN (comme Kordoz). SÛR, contrairement au blink : c'est le CDN, pas l'endpoint à
-    // jeton anti-abus. Bonus : écarte les flux morts (404/403).
+    if (!ex?.url) continue;
     let quality = ex.quality || 'HD';
     if (/\.m3u8/i.test(ex.url)) {
       const probe = await probeHlsResolution(ex.url, ex.headers || {});
-      if (probe.dead) return [];
+      if (probe.dead) continue;
       if (probe.quality) quality = probe.quality;
     }
-    return [{ url: ex.url, quality, language: lang, server: host, headers: ex.headers }];
-  }));
+    results.push({ url: ex.url, quality, language: lang, server: host, headers: ex.headers });
+  }
 
-  const streams = results.flat();
-  console.log(`[Miaw] ${streams.length} flux FR pour tmdb ${tmdbId} (${mediaType})`);
-  return streams;
+  console.log(`[Miaw] ${results.length} flux FR pour tmdb ${tmdbId} (${mediaType})`);
+  return results;
 }
 
 /** Sonde de santé : l'API watch répond-elle avec des lecteurs ? */

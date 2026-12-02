@@ -34,6 +34,7 @@ import { getAnimeUltimeStreams, animeUltimeProbe, getAnimeUltimeEndpoints, reloa
 import { getAnimoflixStreams, animoflixProbe, getAnimoflixEndpoints, reloadAnimoflixEndpoints } from './scrapers/animoflix';
 import { getCinexStreams, cinexProbe, getCinexEndpoints, reloadCinexEndpoints } from './scrapers/cinex';
 import { getMiawStreams, miawProbe, getMiawEndpoints, reloadMiawEndpoints } from './scrapers/miaw';
+import { getPapadustreamStreams, papadustreamProbe, getPapadustreamEndpoints, reloadPapadustreamEndpoints } from './scrapers/papadustream';
 import { getDocstreamStreams } from './scrapers/docstream';
 import { getZoneTelechargementStreams, getZoneTelechargementEndpoints, reloadZoneTelechargementEndpoints } from './scrapers/zonetelechargement';
 import { getNkstrmStreams, NkstrmAuthError, getNkstrmEndpoints, reloadNkstrmEndpoints } from './scrapers/nkstrm';
@@ -121,6 +122,7 @@ interface Stats {
     animoflix: { requests: number; success: number; errors: number; lastSuccess: number | null };
     cinex: { requests: number; success: number; errors: number; lastSuccess: number | null };
     miaw: { requests: number; success: number; errors: number; lastSuccess: number | null };
+    papadustream: { requests: number; success: number; errors: number; lastSuccess: number | null };
   };
   streamsServed: {
     movix: number;
@@ -159,6 +161,7 @@ interface Stats {
     animoflix: number;
     cinex: number;
     miaw: number;
+    papadustream: number;
   };
 }
 
@@ -202,11 +205,12 @@ const stats: Stats = {
     animoflix: { requests: 0, success: 0, errors: 0, lastSuccess: null },
     cinex: { requests: 0, success: 0, errors: 0, lastSuccess: null },
     miaw: { requests: 0, success: 0, errors: 0, lastSuccess: null },
+    papadustream: { requests: 0, success: 0, errors: 0, lastSuccess: null },
   },
-  streamsServed: { movix: 0, netmirror: 0, streamflix: 0, frenchstream: 0, wiflix: 0, voirdrama: 0, moviebox: 0, voiranime: 0, nabistream: 0, coflix: 0, videasy: 0, animesama: 0, nkstrm: 0, vostfree: 0, wavewatch: 0, kordoz: 0, docstream: 0, ztstream: 0, cinestream: 0, dulourd: 0, zenix: 0, kisskh: 0, worldivx: 0, tokyvideo: 0, yablom: 0, ianime: 0, leizy: 0, jour1film: 0, wookafr: 0, cinepulse: 0, mavanime: 0, animesite: 0, animeultime: 0, animoflix: 0, cinex: 0, miaw: 0 },
+  streamsServed: { movix: 0, netmirror: 0, streamflix: 0, frenchstream: 0, wiflix: 0, voirdrama: 0, moviebox: 0, voiranime: 0, nabistream: 0, coflix: 0, videasy: 0, animesama: 0, nkstrm: 0, vostfree: 0, wavewatch: 0, kordoz: 0, docstream: 0, ztstream: 0, cinestream: 0, dulourd: 0, zenix: 0, kisskh: 0, worldivx: 0, tokyvideo: 0, yablom: 0, ianime: 0, leizy: 0, jour1film: 0, wookafr: 0, cinepulse: 0, mavanime: 0, animesite: 0, animeultime: 0, animoflix: 0, cinex: 0, miaw: 0, papadustream: 0 },
 };
 
-function trackSourceResult(source: 'movix' | 'netmirror' | 'streamflix' | 'frenchstream' | 'wiflix' | 'voirdrama' | 'moviebox' | 'voiranime' | 'nabistream' | 'coflix' | 'videasy' | 'animesama' | 'nkstrm' | 'vostfree' | 'wavewatch' | 'kordoz' | 'docstream' | 'ztstream' | 'cinestream' | 'dulourd' | 'zenix' | 'kisskh' | 'worldivx' | 'tokyvideo' | 'yablom' | 'ianime' | 'leizy' | 'jour1film' | 'wookafr' | 'cinepulse' | 'mavanime' | 'animesite' | 'animeultime' | 'animoflix' | 'cinex' | 'miaw', success: boolean, streamCount: number = 0) {
+function trackSourceResult(source: 'movix' | 'netmirror' | 'streamflix' | 'frenchstream' | 'wiflix' | 'voirdrama' | 'moviebox' | 'voiranime' | 'nabistream' | 'coflix' | 'videasy' | 'animesama' | 'nkstrm' | 'vostfree' | 'wavewatch' | 'kordoz' | 'docstream' | 'ztstream' | 'cinestream' | 'dulourd' | 'zenix' | 'kisskh' | 'worldivx' | 'tokyvideo' | 'yablom' | 'ianime' | 'leizy' | 'jour1film' | 'wookafr' | 'cinepulse' | 'mavanime' | 'animesite' | 'animeultime' | 'animoflix' | 'cinex' | 'miaw' | 'papadustream', success: boolean, streamCount: number = 0) {
   stats.sources[source].requests++;
   if (success) {
     stats.sources[source].success++;
@@ -887,7 +891,7 @@ function getManifest(req: express.Request, config?: UserConfig | null) {
 
   return {
     id: 'community.loostream.stremio',
-    version: '1.31.0',
+    version: '1.32.0',
     name: 'LooStream',
     logo: `${baseUrl}/logo.png`,
     description: 'Netflix, Prime, Disney+ mirrors + StreamFlix + Movix VF/VOSTFR',
@@ -1460,9 +1464,14 @@ async function handleStream(req: express.Request, res: express.Response, type: s
       (isSourceEnabled('miaw') ? getMiawStreams(info.tmdbId, type as 'movie' | 'series', extractorConfig, parsed.season, parsed.episode) : Promise.resolve([]))
         .then(r => { trackSourceResult('miaw', true, r.length); recordOutcome('miaw', r.length > 0 ? 'success' : 'empty'); return r; })
         .catch(e => { console.log('[Miaw] Error:', e?.message || e); trackSourceResult('miaw', false); recordOutcome('miaw', 'error', e?.message); return []; }),
+      // Papadustream : agrégateur FR films+séries (Laravel/Livewire, embeds inline).
+      // Hôtes vidzy/uqload + relais kakaflix (voe/doodstream). VF + VOSTFR.
+      (isSourceEnabled('papadustream') ? getPapadustreamStreams(type as 'movie' | 'series', extractorConfig, info.frenchTitle || info.title, info.originalTitle, info.year, parsed.season, parsed.episode) : Promise.resolve([]))
+        .then(r => { trackSourceResult('papadustream', true, r.length); recordOutcome('papadustream', r.length > 0 ? 'success' : 'empty'); return r; })
+        .catch(e => { console.log('[Papadustream] Error:', e?.message || e); trackSourceResult('papadustream', false); recordOutcome('papadustream', 'error', e?.message); return []; }),
     ];
 
-    const SOURCE_NAMES = ['netmirror', 'streamflix', 'movix', 'frenchstream', 'wiflix', 'voirdrama', 'moviebox', 'voiranime', 'nabistream', 'coflix', 'videasy', 'animesama', 'nkstrm', 'vostfree', 'wavewatch', 'kordoz', 'docstream', 'ztstream', 'cinestream', 'dulourd', 'zenix', 'kisskh', 'worldivx', 'tokyvideo', 'yablom', 'ianime', 'leizy', 'jour1film', 'cinepulse', 'mavanime', 'animesite', 'wookafr', 'animeultime', 'animoflix', 'cinex', 'miaw'];
+    const SOURCE_NAMES = ['netmirror', 'streamflix', 'movix', 'frenchstream', 'wiflix', 'voirdrama', 'moviebox', 'voiranime', 'nabistream', 'coflix', 'videasy', 'animesama', 'nkstrm', 'vostfree', 'wavewatch', 'kordoz', 'docstream', 'ztstream', 'cinestream', 'dulourd', 'zenix', 'kisskh', 'worldivx', 'tokyvideo', 'yablom', 'ianime', 'leizy', 'jour1film', 'cinepulse', 'mavanime', 'animesite', 'wookafr', 'animeultime', 'animoflix', 'cinex', 'miaw', 'papadustream'];
     const collected = await collectSources(
       sourcePromises.map((promise, i) => ({
         name: SOURCE_NAMES[i],
@@ -1532,6 +1541,7 @@ async function handleStream(req: express.Request, res: express.Response, type: s
     const animoflixResults = collected[33] as Awaited<ReturnType<typeof getAnimoflixStreams>>;
     const cinexResults = collected[34] as Awaited<ReturnType<typeof getCinexStreams>>;
     const miawResults = collected[35] as Awaited<ReturnType<typeof getMiawStreams>>;
+    const papadustreamResults = collected[36] as Awaited<ReturnType<typeof getPapadustreamStreams>>;
 
     // On accumule des "drafts" (streams sans name/title). name/title sont posés
     // en UNE passe centralisée plus bas (src/display.ts), pour un rendu uniforme.
@@ -2025,10 +2035,8 @@ async function handleStream(req: express.Request, res: express.Response, type: s
       });
     }
 
-    // Miaw : source FR keyée TMDB. blink = URL /api/blink/v (miaw.tv, directable, joue sans
-    // referer) ; vidzy/sharecloudy = déjà extraits. DIRECT-FIRST : on NE pose PAS de referer
-    // (un referer étranger casse le ?ff zen-blk). Si Nuvio ne suit pas le 302 ou ?ff IP-lié
-    // -> basculer miaw.tv en PROXY_FORCED_HOSTS.
+    // Miaw : source FR keyée TMDB. Priorité miwav (CDN direct) > uqload/hd (proxy) > blink
+    // JWT (proxy, fallback). miaw.tv dans PROXY_FORCED_HOSTS (blink JWT IP-lié au serveur).
     for (const mw of miawResults) {
       const d = await deliver(mw.url, {
         ...(mw.headers || {}),
@@ -2043,6 +2051,24 @@ async function handleStream(req: express.Request, res: express.Response, type: s
           ...(d.proxyHeaders ? { proxyHeaders: { request: d.proxyHeaders } } : {}),
         },
         _meta: { quality: mw.quality, language: mw.language, source: 'miaw', server: mw.server },
+      });
+    }
+
+    // Papadustream : source FR films+séries, embeds Livewire (vidzy/uqload/voe/doodstream).
+    for (const pd of papadustreamResults) {
+      const d = await deliver(pd.url, {
+        ...(pd.headers || {}),
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      }, { forceHls: /\.m3u8|m3u8-proxy/i.test(pd.url) }, req, config);
+      if (!d) continue;
+      drafts.push({
+        url: d.url,
+        behaviorHints: {
+          notWebReady: !!d.proxyHeaders,
+          bingeGroup: `papadustream-${pd.server}`,
+          ...(d.proxyHeaders ? { proxyHeaders: { request: d.proxyHeaders } } : {}),
+        },
+        _meta: { quality: pd.quality, language: pd.language, source: 'papadustream', server: pd.server },
       });
     }
 
@@ -3092,6 +3118,10 @@ app.get('/api/miaw/endpoints', (req, res) => {
   const reload = req.query.reload === 'true';
   res.json({ ...(reload ? reloadMiawEndpoints() : getMiawEndpoints()), reloaded: reload });
 });
+app.get('/api/papadustream/endpoints', (req, res) => {
+  const reload = req.query.reload === 'true';
+  res.json({ ...(reload ? reloadPapadustreamEndpoints() : getPapadustreamEndpoints()), reloaded: reload });
+});
 app.get('/api/kisskh/endpoints', (req, res) => {
   const reload = req.query.reload === 'true';
   res.json({ ...(reload ? reloadKisskhEndpoints() : getKisskhEndpoints()), reloaded: reload });
@@ -3196,6 +3226,7 @@ const singleBaseSources: Array<{ path: string; file: string; reload: () => unkno
   { path: 'animoflix', file: 'animoflix-endpoints.json', reload: reloadAnimoflixEndpoints },
   { path: 'cinex', file: 'cinex-endpoints.json', reload: reloadCinexEndpoints },
   { path: 'miaw', file: 'miaw-endpoints.json', reload: reloadMiawEndpoints },
+  { path: 'papadustream', file: 'papadustream-endpoints.json', reload: reloadPapadustreamEndpoints },
   { path: 'nkstrm', file: 'nkstrm-endpoints.json', reload: reloadNkstrmEndpoints },
 ];
 for (const src of singleBaseSources) {
@@ -3999,6 +4030,14 @@ app.get('/api/health', async (_req, res) => {
     results.miaw = { status: ok ? 'up' : 'degraded', latency: Date.now() - mwStart };
   } catch (e: any) {
     results.miaw = { status: 'down', error: e.message };
+  }
+
+  const pdStart = Date.now();
+  try {
+    const ok = await papadustreamProbe();
+    results.papadustream = { status: ok ? 'up' : 'degraded', latency: Date.now() - pdStart };
+  } catch (e: any) {
+    results.papadustream = { status: 'down', error: e.message };
   }
 
   // Une source coupée dans l'admin ne compte plus : ni dans l'état global, ni pour

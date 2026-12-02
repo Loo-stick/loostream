@@ -44,7 +44,14 @@
 //                        pour que le CLIENT n'ait JAMAIS à contacter cinex.buzz (flaggé
 //                        « phishing » par certains AV/Bitdefender) : tout passe par MFP côté
 //                        serveur. Même raison de referer que zen-blk/falzey.
-export const PROXY_FORCED_HOSTS = ['uqload', 'voe.sx', 'vmnow', 'vmeas', 'vmpx.online', 'tnmr', 'zen-blk', 'falzey', 'cinex.buzz'];
+//   - miaw.tv          : blink JWT contient un champ `net` = empreinte réseau de l'appelant
+//                        de /api/watch -> la 302 blink/v est liée à l'IP du serveur, injouable
+//                        en direct depuis le client (confirmé 2026-12-02 : « ne marche quasiment
+//                        jamais » user report). Le proxy suit la 302 depuis notre IP -> OK.
+//                        Les flux miwav (CDN miwav.net) et uqload/hd (CDN uqload.vc) sont
+//                        résolus dans le scraper et arrivent ici sous leurs vrais hosts -> non
+//                        affectés par cette entrée.
+export const PROXY_FORCED_HOSTS = ['uqload', 'voe.sx', 'vmnow', 'vmeas', 'vmpx.online', 'tnmr', 'zen-blk', 'falzey', 'cinex.buzz', 'vidzy.org', 'miaw.tv'];
 
 /** Un hôte est directable s'il n'est pas dans la liste non-directable ci-dessus ET si
  * son token n'est pas LIÉ À L'ASN de l'extracteur. Un CDN qui met `asn=<ASN serveur>`
