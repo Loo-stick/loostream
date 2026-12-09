@@ -9,9 +9,13 @@ import { Wanted, pickBest, expandTitles } from '../matching';
 // AnimeSama (anime-sama.to) — source ANIME (VOSTFR + VF). HTML scraping :
 //   1. Recherche : POST /template-php/defaut/fetch.php?query= -> fiches /catalogue/{slug}/
 //      (fuzzy -> on tranche avec le matcher de titre strict).
-//   2. Épisodes : GET /catalogue/{slug}/{saisonN|film}/{vostfr|vf}/episodes.js
-//      -> `var eps1 = ['url', …]` : UN tableau par LECTEUR, index = épisode-1.
-//   3. Extraction via nos extracteurs (sibnet, ansembed…), 1 miroir suffit par langue.
+//   2. Épisodes : GET /catalogue/{slug}/{saisonN|film}/{vostfr|vf}/ (page HTML)
+//      -> scripts inline `var eps1 = ["lien:109343", …]` : UN tableau par LECTEUR,
+//      index = épisode-1, + un jeton `epsJeton = "{id}.{timestamp}.{hash}"` (~24h).
+//   3. Résolution : GET /api/lien.php?j={epsJeton}&l={id} -> URL d'embed réelle.
+//   4. Extraction via nos extracteurs (sibnet, ansembed…), 1 miroir suffit par langue.
+// Ancien format (titres non migrés) : {page}/episodes.js -> `var eps1 = ['url', …]`
+// avec des URLs directes ; tenté en repli quand la page n'a pas de `var epsN` inline.
 // Gaté sur l'anime (originalLanguage=ja) côté index.ts, comme VoirAnime.
 
 const STREAMS_TTL_MS = 15 * 60 * 1000;
@@ -33,15 +37,42 @@ export interface AnimeSamaStream {
   headers?: Record<string, string>;
 }
 
-/** Renvoie UNE URL par tableau-lecteur (var epsN) pour l'épisode `idx` (0-based). */
+/**
+ * Renvoie UNE entrée par tableau-lecteur (var epsN) pour l'épisode `idx` (0-based) :
+ * une URL (ancien format) ou un `lien:ID` à résoudre via /api/lien.php (nouveau format).
+ */
 export function parseEpisodesJs(js: string, idx: number): string[] {
   const out: string[] = [];
   for (const m of js.matchAll(/var\s+eps\w+\s*=\s*\[([\s\S]*?)\]/g)) {
-    const urls = [...m[1].matchAll(/['"]((?:https?:)?\/\/[^'"]+)['"]/g)].map(u => u[1]);
-    const u = urls[idx];
+    const entries = [...m[1].matchAll(/['"]((?:https?:)?\/\/[^'"]+|lien:\d+)['"]/g)].map(u => u[1]);
+    const u = entries[idx];
     if (u) out.push(u.startsWith('//') ? 'https:' + u : u);
   }
   return out;
+}
+
+export function parseEpsJeton(html: string): string | null {
+  return html.match(/epsJeton\s*=\s*['"]([^'"]+)['"]/)?.[1] ?? null;
+}
+
+const asUrl = (v: unknown): string | null => {
+  if (typeof v !== 'string') return null;
+  const u = v.trim();
+  if (!/^(?:https?:)?\/\/\S+$/.test(u)) return null;
+  return u.startsWith('//') ? 'https:' + u : u;
+};
+
+/** Réponse de /api/lien.php (JSON ou texte brut) -> URL d'embed, ou null (+ erreur éventuelle). */
+export function parseLienResponse(body: string): { url: string | null; error?: string } {
+  let parsed: unknown;
+  try { parsed = JSON.parse(body); } catch { return { url: asUrl(body) }; }
+  if (parsed && typeof parsed === 'object') {
+    const o = parsed as Record<string, unknown>;
+    if (o.erreur || o.error) return { url: null, error: String(o.erreur || o.error) };
+    for (const v of Object.values(o)) { const u = asUrl(v); if (u) return { url: u }; }
+    return { url: null };
+  }
+  return { url: asUrl(parsed) };
 }
 
 async function getText(url: string, referer: string): Promise<string | null> {
@@ -52,6 +83,16 @@ async function getText(url: string, referer: string): Promise<string | null> {
     });
     return status >= 200 && status < 300 ? String(data) : null;
   } catch { return null; }
+}
+
+async function resolveLien(lien: string, jeton: string | null, pageUrl: string): Promise<string | null> {
+  const id = lien.slice('lien:'.length);
+  if (!jeton) { console.log(`[AnimeSama] lien:${id} sans epsJeton (${pageUrl})`); return null; }
+  const body = await getText(`${BASE()}/api/lien.php?j=${encodeURIComponent(jeton)}&l=${id}`, pageUrl);
+  if (body === null) { console.log(`[AnimeSama] lien.php injoignable pour lien:${id}`); return null; }
+  const { url, error } = parseLienResponse(body);
+  if (!url) console.log(`[AnimeSama] lien:${id} non résolu (${error || 'réponse inattendue'})`);
+  return url;
 }
 
 // Recherche -> slug retenu via le matcher (titres FR + original + EN ; pas d'année).
@@ -69,8 +110,8 @@ async function findSlug(titles: string[]): Promise<string | null> {
         },
       );
       const items: { title: string; item: string }[] = [];
-      for (const m of String(data).matchAll(/href="[^"]*\/catalogue\/([a-z0-9-]+)\/"[\s\S]*?asn-search-result-title">([^<]+)</gi)) {
-        items.push({ item: m[1], title: m[2].trim() });
+      for (const m of String(data).matchAll(/href="[^"]*\/catalogue\/([a-z0-9-]+)\/?"[\s\S]*?asn-search-result-title">([\s\S]*?)<\/h3>/gi)) {
+        items.push({ item: m[1], title: m[2].replace(/<[^>]+>/g, '').trim() });
       }
       const best = pickBest(wanted, items);
       if (best) return best.item;
@@ -92,17 +133,27 @@ async function fetchAnimeSamaStreams(
   const streams: AnimeSamaStream[] = [];
 
   for (const lang of ['vostfr', 'vf']) {
-    const js = await getText(`${base}/catalogue/${slug}/${seasonPath}/${lang}/episodes.js`, `${base}/catalogue/${slug}/`);
-    if (!js) continue;
-    // Lecteurs qu'on sait extraire, dédoublonnés par hôte.
-    const seenHost = new Set<string>();
-    const candidates = parseEpisodesJs(js, idx).filter(u => {
-      if (!detectExtractor(u)) return false;
-      let h = ''; try { h = new URL(u).hostname; } catch { return false; }
-      if (seenHost.has(h)) return false; seenHost.add(h); return true;
-    }).slice(0, MAX_EXTRACT);
+    const pageUrl = `${base}/catalogue/${slug}/${seasonPath}/${lang}/`;
+    const html = await getText(pageUrl, `${base}/catalogue/${slug}/`);
+    const jeton = html ? parseEpsJeton(html) : null;
+    let entries = html ? parseEpisodesJs(html, idx) : [];
+    if (!entries.length && !(html && /var\s+eps\w+\s*=\s*\[/.test(html))) {
+      const js = await getText(`${pageUrl}episodes.js`, `${base}/catalogue/${slug}/`);
+      if (js) entries = parseEpisodesJs(js, idx);
+    }
 
-    for (const u of candidates) {
+    // Lecteurs qu'on sait extraire, dédoublonnés par hôte ; les `lien:ID` ne révèlent
+    // leur hôte qu'une fois résolus, d'où la résolution au fil de l'eau.
+    const seenHost = new Set<string>();
+    let tried = 0;
+    for (const entry of entries) {
+      if (tried >= MAX_EXTRACT) break;
+      const u = entry.startsWith('lien:') ? await resolveLien(entry, jeton, pageUrl) : entry;
+      if (!u || !detectExtractor(u)) continue;
+      let h = ''; try { h = new URL(u).hostname; } catch { continue; }
+      if (seenHost.has(h)) continue;
+      seenHost.add(h);
+      tried++;
       const ex = await extractStream(u, extractorConfig).catch(() => null);
       if (ex?.url) {
         // Qualité réelle : HLS -> applyMultiAudio (plus bas) ; MP4 (sibnet) -> sonde
